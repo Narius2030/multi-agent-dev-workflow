@@ -70,7 +70,7 @@ Restart or reload the agent so it picks up the new skills, then confirm that the
 [feature-develop] Add idempotent retry handling to the Kafka consumer in ingest/
 ```
 
-`feature-develop` saves its task plan to `<project-root>/.task-plans/<feature-slug>.md`. If it can't write there, it falls back to `~/.gemini/config/task-plans/<project-slug>/<feature-slug>.md`. It also assigns a preferred model to each stage (planning/review vs. implementation). These preferences are not guarantees. If a model is unavailable, the agent uses the closest available one and says so, but it never skips an approval gate.
+`feature-develop` saves its task plan to `<project-root>/.task-plans/<feature-slug>.md`. If it can't write there, it falls back to `~/.gemini/config/task-plans/<project-slug>/<feature-slug>.md` (Antigravity) or `~/.claude/task-plans/<project-slug>/<feature-slug>.md` (Claude Code). It also assigns a preferred model to each stage (planning/review vs. implementation). These preferences are not guarantees. If a model is unavailable, the agent uses the closest available one and says so, but it never skips an approval gate.
 
 ### Request-type skills
 

@@ -22,11 +22,11 @@ Use this skill to deliver a feature through a controlled, auditable workflow. Fo
 
 ## 1. Understand the request and collect context — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus-5-5`
 
 Before planning or editing files, establish enough context to implement the requested feature correctly.
 
-1. Read the relevant project guidance first, including applicable `AGENTS.md`, `GEMINI.md`, README files, architecture documents, coding standards, and nearby implementation patterns.
+1. Read the relevant project guidance first, including applicable `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, README files, architecture documents, coding standards, and nearby implementation patterns.
 2. Inspect the relevant source files, tests, configuration, dependencies, and git status. Do not overwrite or discard unrelated user changes.
 3. Identify:
    - The user-visible behavior and intended outcome.
@@ -43,7 +43,7 @@ Before planning or editing files, establish enough context to implement the requ
 
 ## 2. Create the feature task plan — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus-5-5`
 
 Create one Markdown task-plan file for each feature before making implementation changes.
 
@@ -52,7 +52,7 @@ Create one Markdown task-plan file for each feature before making implementation
 Use the following precedence:
 
 1. **Preferred, project-local:** `<project-root>/.task-plans/<feature-slug>.md`
-2. **Fallback, global:** `~/.gemini/config/task-plans/<project-slug>/<feature-slug>.md`
+2. **Fallback, global:** `~/.gemini/config/task-plans/<project-slug>/<feature-slug>.md` in Antigravity, or `~/.claude/task-plans/<project-slug>/<feature-slug>.md` in Claude Code
 
 Use the project-local location when the repository is writable. Use the global fallback only when the project-local location is unavailable, excluded by project policy, or the user asks for a global plan. Do not put project-specific plans in a global location by default.
 
@@ -86,7 +86,7 @@ After writing the plan:
 
 ## 3. Approval gate and implementation — Gemini Helium / Claude Sonnet 5.5
 
-**Preferred model:** `gemini-helium` or `claude-sonnet5.5`
+**Preferred model:** `gemini-helium` or `claude-sonnet-5-5`
 
 Proceed only after the user clearly approves the proposed plan. Approval must refer to starting implementation; silence, an unrelated message, or ambiguous feedback is not approval.
 
@@ -112,7 +112,7 @@ When implementation is ready, set status to `IN_REVIEW` and hand off to Stage 4.
 
 ## 4. Review implementation against the plan — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus-5-5`
 
 Perform an independent review of the actual diff and resulting behavior against the approved task plan.
 
@@ -173,18 +173,18 @@ When the review-fix loop is complete:
 
 ## Model routing summary
 
-| Workflow stage | Preferred model |
-|---|---|
-| 0. Detect `[feature-develop]` tag | Gemini Helium (`gemini-helium`) |
-| 1. Gather context and clarify requirements | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 2. Create and refine task plan | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 3. Implement after explicit approval | Gemini Helium (`gemini-helium`) / Claude Sonnet 5.5 (`claude-sonnet5.5`) |
-| 4. Review, fix, and re-review | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 5. Present final review and wait for acceptance | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
+| Workflow stage | Antigravity | Claude Code |
+|---|---|---|
+| 0. Detect `[feature-develop]` tag | Gemini Helium (`gemini-helium`) | Active model |
+| 1. Gather context and clarify requirements | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus-5-5`) | Opus (`opus`) |
+| 2. Create and refine task plan | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus-5-5`) | Opus (`opus`) |
+| 3. Implement after explicit approval | Gemini Helium (`gemini-helium`) / Claude Sonnet 5.5 (`claude-sonnet-5-5`) | Sonnet (`sonnet`), as a subagent |
+| 4. Review, fix, and re-review | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus-5-5`) | Opus (`opus`) |
+| 5. Present final review and wait for acceptance | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus-5-5`) | Opus (`opus`) |
 
-Model names are routing preferences, not guarantees that a given model is available in every Antigravity installation. If a preferred model is unavailable, use the closest available model with the same role and disclose the substitution. Never skip a workflow gate because a model is unavailable.
+Model names are routing preferences, not guarantees that a given model is available in every Antigravity or Claude Code installation. If a preferred model is unavailable, use the closest available model with the same role and disclose the substitution. Never skip a workflow gate because a model is unavailable.
 
-If the session uses Orchestrator, do not switch models manually; see [Orchestrator sessions](#orchestrator-sessions).
+If the session uses Orchestrator, do not switch models manually; see [Orchestrator sessions](#orchestrator-sessions). In Claude Code, follow [Claude Code sessions](#claude-code-sessions) instead of the per-stage **Preferred model** lines.
 
 ## Non-negotiable rules
 
@@ -202,7 +202,8 @@ If the session uses Orchestrator, do not switch models manually; see [Orchestrat
 ## Model Handoff Protocol
 
 IMPORTANT:
-Skills cannot directly change the active model in Antigravity.
+Skills cannot directly change the active model in Antigravity
+or Claude Code.
 Model assignments are routing preferences, not executable
 model-switching commands.
 
@@ -214,9 +215,23 @@ If the current session uses **Orchestrator** (`gemini-pro-orchestrator` in the A
 - Do not ask the user to switch models, even if Orchestrator's configured models differ from the preferred models.
 - Still follow every approval gate, including plan approval before implementation and the user's final acceptance.
 
+### Claude Code sessions
+
+If the workflow runs in Claude Code, use only Claude models and never ask the user to switch to a Gemini model. The aliases `opus` and `sonnet` select the current version of each model.
+
+- **Stage 0:** continue on the active model.
+- **Stages 1, 2, 4, and 5:** run in the main session on Opus. If the main session is on another model, ask the user once, at Stage 1, to run `/model opus`. If they decline, continue on the active model and disclose it.
+- **Stage 3:** after the user approves the plan, keep the main session on Opus and delegate implementation to a subagent with `model: sonnet`. No manual model change is needed.
+  - The subagent does not see the conversation. Give it the task-plan path, the approved scope, the Stage 3 rules, the path to `../clean-code/SKILL.md`, and the checks to run.
+  - The subagent must stop and report back if the plan needs a material change. The main session then asks the user.
+  - If a subagent cannot be started on Sonnet, implement in the main session and disclose the substitution.
+- **Review fixes in Stage 4:** delegate substantial fixes to a Sonnet subagent, make small ones directly, and review the new diff on Opus.
+- Read the actual diff and check results in Stage 4. Do not rely on the subagent's summary.
+- Still follow every approval gate, including plan approval before implementation and the user's final acceptance.
+
 ### Required behavior
 
-When the session is not using Orchestrator, at each workflow stage:
+When the session is in Antigravity and not using Orchestrator, at each workflow stage:
 
 1. Check whether the active model matches the preferred model.
 2. If it does, continue normally.
@@ -227,7 +242,7 @@ When the session is not using Orchestrator, at each workflow stage:
    - Preserve the current workflow state.
    - Wait for the user to switch models and explicitly resume.
 
-### Model assignments
+### Model assignments (Antigravity)
 
 | Stage | Preferred model |
 |---|---|
@@ -240,7 +255,7 @@ When the session is not using Orchestrator, at each workflow stage:
 
 ### Handoff messages
 
-Use these only when the session is not running on Orchestrator.
+Use these only in Antigravity, when the session is not running on Orchestrator.
 
 Context discovery:
 "Please switch to Gemini 4 Neon or Gemini 4 Carbon or Claude Opus 5.5.
