@@ -9,7 +9,7 @@ description: Runs a gated feature-development workflow when a user request is ex
 
 Use this skill to deliver a feature through a controlled, auditable workflow. Follow the stages below **in order**. Do not skip approval gates, silently change scope, or declare the task complete before the user's final review.
 
-## 0. Request tag gate — Gemini Flash 3.8
+## 0. Request tag gate — Gemini Helium
 
 1. Inspect the user's request before doing any feature-development work.
 2. Activate this workflow only when the request contains the exact tag `[feature-develop]`.
@@ -18,11 +18,11 @@ Use this skill to deliver a feature through a controlled, auditable workflow. Fo
    - Respond normally to the request, or ask the user to add `[feature-develop]` if they intended to invoke this skill.
 4. If the tag is present, continue to Stage 1.
 
-**Preferred model:** `gemini-flash3.8`
+**Preferred model:** `gemini-helium`
 
-## 1. Understand the request and collect context — Gemini Neon / Gemini Argon 4 / Claude Opus 5.5
+## 1. Understand the request and collect context — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-neon` or `gemini-argon4` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
 
 Before planning or editing files, establish enough context to implement the requested feature correctly.
 
@@ -41,9 +41,9 @@ Before planning or editing files, establish enough context to implement the requ
 
 **Exit condition:** The feature is sufficiently understood to write a concrete, verifiable plan. If essential questions remain unanswered, stay in this stage.
 
-## 2. Create the feature task plan — Gemini Neon / Gemini Argon 4 / Claude Opus 5.5
+## 2. Create the feature task plan — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-neon` or `gemini-argon4` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
 
 Create one Markdown task-plan file for each feature before making implementation changes.
 
@@ -84,9 +84,9 @@ After writing the plan:
 3. Ask the user explicitly whether they approve starting implementation.
 4. **Stop. Do not edit implementation files, run code generators that modify the project, or make feature changes until explicit approval is received.**
 
-## 3. Approval gate and implementation — Gemini Hydrogen / Claude Sonnet 5.5
+## 3. Approval gate and implementation — Gemini Helium / Claude Sonnet 5.5
 
-**Preferred model:** `gemini-hydrogen` or `claude-sonnet5.5`
+**Preferred model:** `gemini-helium` or `claude-sonnet5.5`
 
 Proceed only after the user clearly approves the proposed plan. Approval must refer to starting implementation; silence, an unrelated message, or ambiguous feedback is not approval.
 
@@ -110,9 +110,9 @@ After approval:
 
 When implementation is ready, set status to `IN_REVIEW` and hand off to Stage 4.
 
-## 4. Review implementation against the plan — Gemini Neon / Gemini Argon 4 / Claude Opus 5.5
+## 4. Review implementation against the plan — Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5
 
-**Preferred model:** `gemini-neon` or `gemini-argon4` or `claude-opus5.5`
+**Preferred model:** `gemini-4-neon` or `gemini-4-carbon` or `claude-opus5.5`
 
 Perform an independent review of the actual diff and resulting behavior against the approved task plan.
 
@@ -175,14 +175,16 @@ When the review-fix loop is complete:
 
 | Workflow stage | Preferred model |
 |---|---|
-| 0. Detect `[feature-develop]` tag | Gemini Flash 3.8 (`gemini-flash3.8`) |
-| 1. Gather context and clarify requirements | Gemini Argon 4 (`gemini-argon4`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 2. Create and refine task plan | Gemini Argon 4 (`gemini-argon4`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 3. Implement after explicit approval | Gemini Hydrogen (`gemini-hydrogen`) / Claude Sonnet 5.5 (`claude-sonnet5.5`) |
-| 4. Review, fix, and re-review | Gemini Argon 4 (`gemini-argon4`) / Claude Opus 5.5 (`claude-opus5.5`) |
-| 5. Present final review and wait for acceptance | Gemini Argon 4 (`gemini-argon4`) / Claude Opus 5.5 (`claude-opus5.5`) |
+| 0. Detect `[feature-develop]` tag | Gemini Helium (`gemini-helium`) |
+| 1. Gather context and clarify requirements | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
+| 2. Create and refine task plan | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
+| 3. Implement after explicit approval | Gemini Helium (`gemini-helium`) / Claude Sonnet 5.5 (`claude-sonnet5.5`) |
+| 4. Review, fix, and re-review | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
+| 5. Present final review and wait for acceptance | Gemini 4 Neon (`gemini-4-neon`) / Gemini 4 Carbon (`gemini-4-carbon`) / Claude Opus 5.5 (`claude-opus5.5`) |
 
 Model names are routing preferences, not guarantees that a given model is available in every Antigravity installation. If a preferred model is unavailable, use the closest available model with the same role and disclose the substitution. Never skip a workflow gate because a model is unavailable.
+
+If the session uses Orchestrator, do not switch models manually; see [Orchestrator sessions](#orchestrator-sessions).
 
 ## Non-negotiable rules
 
@@ -204,9 +206,17 @@ Skills cannot directly change the active model in Antigravity.
 Model assignments are routing preferences, not executable
 model-switching commands.
 
+### Orchestrator sessions
+
+If the current session uses **Orchestrator** (`gemini-pro-orchestrator` in the Antigravity CLI), no manual model change is needed at any stage. Orchestrator automatically hands work between its configured planner model (planning and review) and executor model (implementation and checks).
+
+- Skip the model check and handoff messages below, and continue with the current stage.
+- Do not ask the user to switch models, even if Orchestrator's configured models differ from the preferred models.
+- Still follow every approval gate, including plan approval before implementation and the user's final acceptance.
+
 ### Required behavior
 
-At each workflow stage:
+When the session is not using Orchestrator, at each workflow stage:
 
 1. Check whether the active model matches the preferred model.
 2. If it does, continue normally.
@@ -221,27 +231,29 @@ At each workflow stage:
 
 | Stage | Preferred model |
 |---|---|
-| Request detection | Gemini Flash 3.8 |
-| Context discovery | Gemini Neon / Gemini Argon 4 / Claude Opus 5.5 |
-| Task planning | Gemini Neon / Gemini Argon 4 / Claude Opus 5.5 |
-| Implementation | Gemini Hydrogen / Claude Sonnet 5.5 |
-| Independent review | Gemini Neon / Gemini Argon 4 / Claude Opus 5.5 |
+| Request detection | Gemini Helium |
+| Context discovery | Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5 |
+| Task planning | Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5 |
+| Implementation | Gemini Helium / Claude Sonnet 5.5 |
+| Independent review | Gemini 4 Neon / Gemini 4 Carbon / Claude Opus 5.5 |
 | Final acceptance | User |
 
 ### Handoff messages
 
+Use these only when the session is not running on Orchestrator.
+
 Context discovery:
-"Please switch to Gemini Neon or Gemini Argon 4 or Claude Opus 5.5 if I'm not using Orchestror(Neon/Argon).
+"Please switch to Gemini 4 Neon or Gemini 4 Carbon or Claude Opus 5.5.
 Resume context discovery when ready."
 
 Implementation:
 "Implementation plan approved.
-Please switch to Gemini Hydrogen or Claude Sonnet 5.5.
+Please switch to Gemini Helium or Claude Sonnet 5.5.
 Resume implementation when ready."
 
 Independent review:
 "Implementation completed.
-Please switch to Gemini Neon or Gemini Argon 4 or Claude Opus 5.5.
+Please switch to Gemini 4 Neon or Gemini 4 Carbon or Claude Opus 5.5.
 Resume independent review when ready."
 
 ### Important constraints
