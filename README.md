@@ -1,4 +1,4 @@
-# gemini-agent-skills
+#  multi-agent-dev-workflow
 
 A collection of reusable **agent skills** for Google Antigravity / Gemini-based coding agents, plus an optional **two-agent workflow** in which you talk only to Claude Code: it runs the work and writes the code, calls Antigravity to plan and review, and you approve. Each skill is a self-contained Markdown workflow (`SKILL.md`) that tells the agent how to handle a specific kind of engineering request — from quick one-off tasks to gated feature development, debugging, code review, and research.
 
