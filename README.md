@@ -185,7 +185,6 @@ The other skills are picked by what you ask for, so you don't need a tag:
 
 The skills work best with a global instruction file (for example `AGENTS.md` or `GEMINI.md`) that sets up routing:
 
-```markdown
 | Skill | When to use |
 |---|---|
 | `ad-hoc` | Simple, discrete, on-demand requests |
@@ -199,7 +198,6 @@ The skills work best with a global instruction file (for example `AGENTS.md` or 
 
 - `[ad-hoc]`, `[feature-develop]`, and `[on-call]` select those skills explicitly.
 - For other tasks, select a relevant skill based on the request.
-```
 
 ## Prerequisites
 
