@@ -22,7 +22,10 @@ Review for defects and risks, not stylistic preference alone.
 
 ## Findings format
 For each finding:
-- Severity: Critical / High / Medium / Low / Informational.
+- Severity:
+  - BLOCKER: must not ship. Wrong results, data loss or corruption, a security hole, or an outage.
+  - MAJOR: should be fixed before merge. A real defect or risk under realistic conditions.
+  - MINOR: worth fixing, but safe to ship.
 - Location: file and relevant line/function.
 - Scenario and impact.
 - Evidence and why current behavior is incorrect/risky.

@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Task state for Antigravity and Claude Code, stored in ~/shared-repository/task-plans.
+
+You normally type none of this: Claude Code runs it, and you answer in its chat with
+  approve | accept | deny: <why> | cancel | skip antigravity     (add the slug if several tasks wait)
+  duyệt | chốt | trả lại: <why> | hủy | bỏ qua antigravity       the same in Vietnamese; reject: <why> also works
+
+For you:
+  taskplan doctor                            check the setup, with one small Antigravity call
+  taskplan init                              enroll the current git project (turns the edit gate on)
+  taskplan list [--all]   show SLUG   check
+  taskplan approve|accept|deny|cancel|skip SLUG [-m WHY]     same decisions, from your own terminal
+
+For the agents:
+  taskplan new TYPE SLUG --title T --request R [--projects a,b]   TYPE: feature | incident | adhoc | note
+  taskplan plan SLUG [--repo PATH] [-m ANSWERS]     Antigravity (Gemini) writes the plan into the task
+  taskplan review SLUG [--repo PATH[:BASE]]         Antigravity (Gemini) reviews the real diff
+  taskplan set SLUG STATUS -m MSG
+  taskplan save SLUG -m MSG
+  taskplan scope SLUG --projects a,b -m WHY         change which repos a DRAFT covers
+  taskplan promote SLUG -m WHY                      turn an adhoc task into a feature
+  taskplan done SLUG --result R --verify V          close an adhoc task or a note
+
+Options: --project NAME, --as antigravity (required there), --repo is repeatable.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+REPO = os.path.realpath(os.path.expanduser("~/shared-repository"))
+PLANS = os.path.join(REPO, "task-plans")
+TEMPLATE = {"feature": "feature-develop/plan-template.md", "incident": "feature-develop/plan-template.md",
+            "adhoc": "ad-hoc/task-template.md", "note": "research-decision/note-template.md"}
+# Who may create or work on each type. Antigravity plans and reviews; it never codes.
+OWNERS = {"feature": ("antigravity", "claude-code"), "incident": ("claude-code",),
+          "adhoc": ("claude-code",), "note": ("antigravity", "claude-code")}
+COMMAND_RULES = """
+This session is read-only and a hook checks every tool call. Reads are approved at once; anything else is refused with a
+reason, and nobody can grant more. After a refusal, use an allowed read or skip it and state what you could not check.
+- Allowed: reading files in the project folders; ls, cat, head, tail, grep, find, wc, sort, cut, jq, yq, diff, sed -n 'A,Bp';
+  git status, log, diff, show, blame, grep, ls-files, branch -a; kubectl get, describe, logs, top, events.
+  Pipes, && and ; between these are fine.
+- Refused: changing files, git, or the cluster; kubectl exec; running code or tests; network tools; files that may hold
+  secrets; shell variables, command substitution, and redirects other than to /dev/null."""
+PLAN_PROMPT = """You are the planner. Another agent, Claude Code, will implement your plan without seeing this conversation.
+Read the task file {plan} and the code in {repos}. Plan this {kind}.
+{size}
+Every step must name files and be specific enough to follow. Put commands in the plan as proposals; run nothing that
+changes anything. Do not edit files, run taskplan, or call another agent. Separate verified facts from assumptions.
+Fill in rollout only if there are several repos: the contract between them, then one line per repo starting with
+"- <repo-name>: " with its change, merge order, what works if only it is deployed, and rollback.
+In questions put only what blocks the plan and the code cannot answer; otherwise leave it empty.
+{feedback}""" + COMMAND_RULES
+FULL = "Choose the simplest design that works. Cover idempotency, partial failure, schema compatibility, backfill, and rollback."
+REVIEW_PROMPT = """Use the code-review skill. You are the independent reviewer before a human sees this.
+Review every .diff file in {tmp} together against the plan in {plan}. Also read these untracked files: {extra}.
+Check correctness, idempotency, ordering, partial failure and retries, schema compatibility, backfill safety, secrets,
+and whether the tests would catch a real regression. If there are several repos, check that they agree on contracts and
+that each rollout step works before the next is deployed. Do not edit files, run taskplan, or call another agent.
+Return at most 10 findings. Do not invent findings. Say what you did not review.""" + COMMAND_RULES
+STR = {"type": "string"}
+PLAN_FIELDS = {"context": "Context and evidence", "scope": "Scope and non-goals", "solution": "Proposed solution",
+               "rollout": "Repositories and rollout", "steps": "Steps", "data_safety": "Data safety",
+               "tests": "Test plan and acceptance criteria"}
+PLAN_SCHEMA = {"type": "object", "properties": {**{k: STR for k in PLAN_FIELDS}, "questions": {"type": "array", "items": STR}},
+               "required": [*PLAN_FIELDS, "questions"]}
+FINDING = {"severity": {"type": "string", "enum": ["BLOCKER", "MAJOR", "MINOR"]}, "location": STR, "scenario": STR, "fix": STR}
+REVIEW_SCHEMA = {"type": "object", "properties": {"findings": {"type": "array", "items": {
+    "type": "object", "properties": FINDING, "required": list(FINDING)}}, "not_reviewed": STR},
+    "required": ["findings", "not_reviewed"]}
+CROSS = "_cross"  # folder for tasks that cover several projects
+START = {"feature": "DRAFT", "incident": "DRAFT", "adhoc": "IMPLEMENTING", "note": "DRAFT"}
+CLOSED = {"ACCEPTED", "REJECTED", "DONE"}
+# (from, to): who may do it. "agent" is either agent.
+PLAN_MOVES = {
+    ("DRAFT", "AWAITING_APPROVAL"): "agent", ("AWAITING_APPROVAL", "DRAFT"): "agent",
+    ("AWAITING_APPROVAL", "APPROVED"): "human", ("AWAITING_APPROVAL", "REJECTED"): "human",
+    ("APPROVED", "IMPLEMENTING"): "claude-code", ("APPROVED", "DRAFT"): "agent",
+    ("IMPLEMENTING", "DRAFT"): "claude-code", ("IMPLEMENTING", "IN_REVIEW"): "claude-code",
+    ("IN_REVIEW", "IMPLEMENTING"): "claude-code",
+    ("IN_REVIEW", "AWAITING_USER_FINAL_REVIEW"): "claude-code",
+    ("AWAITING_USER_FINAL_REVIEW", "ACCEPTED"): "human",
+    ("AWAITING_USER_FINAL_REVIEW", "IMPLEMENTING"): "human"}
+NEEDS_APPROVAL = {"APPROVED", "IMPLEMENTING", "IN_REVIEW", "AWAITING_USER_FINAL_REVIEW", "ACCEPTED"}
+PLAN_SECTIONS = ["Request or incident", "Context and evidence", "Scope and non-goals", "Proposed solution",
+                 "Steps", "Data safety", "Test plan and acceptance criteria"]
+APPROVED_SECTIONS = ["Scope and non-goals", "Proposed solution", "Steps", "Data safety"]
+CROSS_PLAN, CROSS_RESULT = "Repositories and rollout", "Results per repository"
+SECRETS = re.compile(r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_\w{30,}|xox[bap]-[\w-]{10,}"
+                     r"|eyJ[\w-]{15,}\.eyJ[\w-]{15,}|\b\w*(?:password|passwd|secret|token|api_?key)\s*[=:]\s*['\"]?[^\s'\"<$*]{8,}"
+                     r"|://[^/\s:@]+:[^@\s<$*]{3,}@", re.I)
+
+
+def die(msg, code=1):
+    print("taskplan: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def git(*a, cwd=REPO, ok=False):
+    r = subprocess.run(["git", "-C", cwd, *a], text=True, capture_output=True)
+    if r.returncode and not ok:
+        die(f"git {a[0]} failed: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def project_of(path):
+    """Name of the main checkout, so worktrees of one repo share a project."""
+    while not os.path.isdir(path):
+        path = os.path.dirname(path)
+    r = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path, ok=True)
+    if r.returncode:
+        return None
+    d = os.path.realpath(r.stdout.strip())
+    return os.path.basename(os.path.dirname(d) if os.path.basename(d) == ".git" else d)
+
+
+def header(text):
+    m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    if not m:
+        die("the header is missing")
+    out = {}
+    for line in m.group(1).splitlines():
+        k, _, v = line.partition(":")
+        out[k.strip()] = v.split(" #")[0].strip()
+    return out
+
+
+def with_header(text, h):
+    body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S)
+    return "---\n" + "".join(f"{k}: {v}".rstrip() + "\n" for k, v in h.items()) + "---\n" + body
+
+
+def section(text, name):
+    m = re.search(rf"^## {re.escape(name)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    return re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip() if m else ""
+
+
+def projects(h):
+    return [x.strip() for x in h.get("projects", "").split(",") if x.strip()] or [h.get("project")]
+
+
+def enrolled(proj):
+    return os.path.exists(os.path.join(PLANS, proj, ".enrolled"))
+
+
+def parse_projects(value):
+    names = list(dict.fromkeys(x.strip() for x in value.split(",") if x.strip()))
+    if len(names) < 2:
+        die("--projects needs at least two repos, such as a,b")
+    missing = [n for n in names if n.startswith((".", "_")) or "/" in n or not enrolled(n)]
+    if missing:
+        die("not enrolled: " + ", ".join(missing) + "; check the folder name, or run taskplan init in that repo")
+    return ", ".join(names)
+
+
+def unnamed(text, name, projs):
+    """Projects with no line of their own in a section."""
+    body = section(text, name)
+    return [p for p in projs if not re.search(rf"^[-|*\s`]*{re.escape(p)}[`\s]*[:|].*\w", body, re.M)]
+
+
+def digest(text):
+    parts = [section(text, s) for s in APPROVED_SECTIONS]
+    projs = projects(header(text))
+    if len(projs) > 1:
+        parts += [section(text, CROSS_PLAN), ",".join(projs)]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
+def problems(text):
+    h = header(text)
+    t, s, out = h.get("type"), h.get("status"), []
+    if t not in TEMPLATE:
+        return [f"unknown type {t}"]
+    if t in ("feature", "incident"):
+        if s not in {x for m in PLAN_MOVES for x in m}:
+            out.append(f"unknown status {s}")
+        if s not in ("DRAFT", "REJECTED"):
+            out += [f"section '{n}' is empty" for n in PLAN_SECTIONS if not section(text, n)]
+        projs = projects(h)
+        if len(projs) > 1:
+            if s not in ("DRAFT", "REJECTED"):
+                out += [f"'{CROSS_PLAN}' has no line for {p}" for p in unnamed(text, CROSS_PLAN, projs)]
+            if s in ("IN_REVIEW", "AWAITING_USER_FINAL_REVIEW", "ACCEPTED"):
+                out += [f"'{CROSS_RESULT}' has no line for {p}" for p in unnamed(text, CROSS_RESULT, projs)]
+        if s in NEEDS_APPROVAL:
+            if not h.get("approved_by"):
+                out.append("no approval recorded")
+            elif h.get("approved_hash") != digest(text):
+                out.append("the approved scope, solution, steps, or data safety changed after approval; "
+                           "set DRAFT and ask for approval again")
+    elif t == "adhoc":
+        if s not in ("DRAFT", "IMPLEMENTING", "IN_REVIEW", "DONE", "REJECTED"):
+            out.append(f"unknown status {s}")
+    elif s not in (START[t], "DONE", "REJECTED"):
+        out.append(f"unknown status {s}")
+    if SECRETS.search(text):
+        out.append("it looks like it contains a secret; remove it")
+    return out
+
+
+def pull():
+    if git("rev-parse", "@{u}", ok=True).returncode == 0:
+        r = git("pull", "--rebase", "--autostash", "-q", ok=True)
+        if r.returncode:
+            git("rebase", "--abort", ok=True)
+            die("cannot pull the shared repository, so the state may be out of date: " + r.stderr.strip(), 3)
+
+
+def share(path, msg, *moved):
+    paths = [path, *moved]
+    git("add", "-A", "--", *paths)
+    if git("diff", "--cached", "--quiet", "--", *paths, ok=True).returncode == 0:
+        print("nothing to share")
+        return
+    git("commit", "-q", "-m", msg, "--", *paths)
+    if not git("remote").stdout.strip():
+        print("note: the shared repository has no remote, so this is saved on this machine only")
+        return
+    for _ in range(2):
+        if git("push", "-q", "-u", "origin", "HEAD", ok=True).returncode == 0:
+            return
+        pull()
+    die("committed here but not pushed; fix the remote and run save again", 3)
+
+
+def tasks():
+    for root, dirs, files in os.walk(PLANS):
+        dirs.sort()
+        for f in sorted(files):
+            if f.endswith(".md") and os.path.dirname(root) == PLANS:
+                yield os.path.join(root, f)
+
+
+def find(slug, project):
+    hits = [p for p in tasks() if os.path.basename(p) == slug + ".md"
+            and (not project or project in projects(header(read(p))) + [os.path.basename(os.path.dirname(p))])]
+    if len(hits) != 1:
+        die(f"{len(hits)} tasks named {slug}; " + ("add --project" if hits else "run: taskplan list --all"))
+    return hits[0]
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(p, s):
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+
+
+def log(text, who, msg):
+    line = f"- {stamp()} {who}: {msg}\n"
+    return text.rstrip("\n") + "\n" + line
+
+
+def header_untouched(path, text):
+    old = git("show", "HEAD:" + os.path.relpath(path, REPO), ok=True)
+    if old.returncode == 0 and header(old.stdout) != header(text):
+        die("the header was edited by hand; restore it and use: taskplan set")
+
+
+def stamp():
+    """Local time with its UTC offset, so that people in different time zones can read one log."""
+    return f"{datetime.datetime.now().astimezone():%Y-%m-%d %H:%M %z}"
+
+
+def verdicts(text):
+    """Severity and verdict of each finding in the last review round."""
+    last = section(text, "Review findings").split("### Round ")[-1]
+    return re.findall(r"^- (R[\d.]+) (BLOCKER|MAJOR|MINOR)\b.*\n  - Verdict:[ \t]*(.*)", last, re.M)
+
+
+def review_ready(h, text):
+    if h.get("ai_review"):
+        open_ = [i for i, sev, v in verdicts(text)
+                 if sev != "MINOR" and not re.match(r"(CONFIRMED|REJECTED|UNSURE)\b.*\w", v)]
+        if open_:
+            die("write a verdict (CONFIRMED, REJECTED or UNSURE, with evidence) for " + ", ".join(open_))
+    elif not h.get("ai_skip"):
+        die("run `taskplan review` first; only the user can waive it, by replying `skip antigravity` (`bỏ qua antigravity`)")
+
+
+def move(path, new, who, msg):
+    text = read(path)
+    header_untouched(path, text)
+    h = header(text)
+    t, cur = h["type"], h["status"]
+    cancel = who == "human" and new == "REJECTED" and cur not in CLOSED
+    if t in ("adhoc", "note") and not cancel:
+        die(f"{t} tasks close with: taskplan done, or promote an adhoc task to a feature")
+    if who != "human" and who not in OWNERS[t]:
+        die(f"{t} tasks belong to {' or '.join(OWNERS[t])}, not {who}")
+    need = PLAN_MOVES.get((cur, new))
+    if not need and not cancel:
+        die(f"{cur} cannot go to {new}; allowed: " + ", ".join(b for a, b in PLAN_MOVES if a == cur))
+    if not cancel and need != who and need != "agent":
+        die(f"{cur} to {new} belongs to {need}, not {who}")
+    if new == "AWAITING_APPROVAL" and t == "feature" and who == "claude-code" and not h.get("ai_plan") and not h.get("ai_skip"):
+        die("run `taskplan plan` first; only the user can waive it, by replying `skip antigravity` (`bỏ qua antigravity`)")
+    if new == "AWAITING_USER_FINAL_REVIEW":
+        review_ready(h, text)
+    if new in ("DRAFT", "IMPLEMENTING"):
+        h["ai_review"] = ""  # the code will change, so it needs a new review
+    h["status"] = new
+    if new == "APPROVED":
+        h["approved_by"] = f"{os.environ.get('USER', 'user')} {stamp()}"
+        h["approved_hash"] = digest(text)
+    if new in ("DRAFT", "REJECTED"):
+        h["ai_plan"] = h["approved_hash"] = ""
+        if "approved_by" in h:
+            h["approved_by"] = ""
+    h["next"] = {"DRAFT": "antigravity" if who == "antigravity" else "claude-code", "AWAITING_APPROVAL": "human",
+                 "AWAITING_USER_FINAL_REVIEW": "human", "ACCEPTED": "none", "REJECTED": "none"}.get(new, "claude-code")
+    out = log(with_header(text, h), who, f"{cur} > {new}. {msg}")
+    bad = problems(out)
+    if bad:
+        die("not moved: " + "; ".join(bad))
+    write(path, out)
+    share(path, f"{h['project']}/{h['slug']}: {new}")
+    if new == "IMPLEMENTING":
+        for f in tasks():
+            o = header(read(f))
+            both = set(projects(o)) & set(projects(h))
+            if f != path and both and o["status"] in ("IMPLEMENTING", "IN_REVIEW"):
+                print(f"warning: {o['slug']} is also {o['status']} in {', '.join(sorted(both))}; use a separate branch or worktree")
+    print(f"{h['slug']}: {new}, next: {h['next']}")
+
+
+def skip(path, msg):
+    text = read(path)
+    header_untouched(path, text)
+    h = header(text)
+    if h["type"] in ("adhoc", "note") or h["status"] in CLOSED:
+        die("nothing to skip on this task")
+    h["ai_skip"] = f"{os.environ.get('USER', 'user')} {stamp()}"
+    write(path, log(with_header(text, h), "human", "Antigravity waived for this task. " + msg))
+    share(path, f"{h['project']}/{h['slug']}: antigravity waived")
+    print(f"{h['slug']}: Antigravity waived; say so in the final summary")
+
+
+WAITING = {"approve": {"AWAITING_APPROVAL"}, "accept": {"AWAITING_USER_FINAL_REVIEW"},
+           "reject": {"AWAITING_APPROVAL", "AWAITING_USER_FINAL_REVIEW"},
+           "cancel": {"DRAFT", "AWAITING_APPROVAL", "APPROVED", "IMPLEMENTING", "IN_REVIEW", "AWAITING_USER_FINAL_REVIEW"},
+           "skip": {"DRAFT", "IMPLEMENTING", "IN_REVIEW"}}
+
+
+def apply(verb, path, msg):
+    st = header(read(path))["status"]
+    if st not in WAITING[verb]:
+        die(f"cannot {verb} a task that is {st}")
+    if verb == "skip":
+        return skip(path, msg)
+    new = {"approve": "APPROVED", "accept": "ACCEPTED", "cancel": "REJECTED"}.get(
+        verb, "DRAFT" if st == "AWAITING_APPROVAL" else "IMPLEMENTING")
+    move(path, new, "human", msg or verb)
+
+
+# "deny" needs a colon before its reason, so that an ordinary request such as "deny access to X" is not a decision.
+DECISION = re.compile(r"(?:(duyệt|approve)|(chốt|accept)|(trả lại|reject|deny(?=\s*(?::|[.!]?$)))|(hủy|huỷ|cancel)|(bỏ qua antigravity|skip antigravity))"
+                      r"(?:[\s:,]+(.*?))?[.!]?", re.I | re.S)
+
+
+def parse_decision(prompt):
+    """(verb, rest) if the whole message is a decision, else None."""
+    m = DECISION.fullmatch(unicodedata.normalize("NFC", prompt).strip())
+    if not m:
+        return None
+    verb = ("approve", "accept", "reject", "cancel", "skip")[next(i for i in range(5) if m[i + 1])]
+    rest = (m[6] or "").strip()
+    if verb != "reject" and rest and not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,70}", rest):
+        return None
+    return verb, rest
+
+
+def decide(verb, rest, cwd):
+    """Apply a decision the user typed in Claude Code's chat. Called by hooks/user_decision.py only."""
+    pull()
+    here = project_of(cwd)
+    wait = [(p, header(read(p))) for p in tasks()]
+    wait = [(p, h) for p, h in wait if h["status"] in WAITING[verb] and h["type"] != "note"
+            and not (verb == "skip" and h["type"] == "adhoc")]
+    first, _, tail = rest.partition(" ")
+    named = [x for x in wait if x[1]["slug"] == first.rstrip(":,")]
+    if named:
+        rest = tail.strip()
+    elif verb != "reject" and rest:
+        die(f"no task named {rest} is waiting for this")
+    else:
+        named = [x for x in wait if here in projects(x[1])] or wait
+    if len(named) != 1:
+        die("which one? Reply again with the slug: " + ", ".join(h["slug"] for _, h in named) if named
+            else "no task is waiting for this")
+    if verb == "reject" and not rest:
+        die("say what to change, such as `deny: rename the column` (`trả lại: đổi tên cột`)")
+    apply(verb, named[0][0], rest)
+
+
+def settings():
+    p = os.path.join(REPO, "taskplan.json")
+    try:
+        c = json.loads(read(p)) if os.path.exists(p) else {}
+    except ValueError:
+        die(f"{p} is not valid JSON")
+    out = {k: c.get(k, "gemini-4-neon") for k in ("plan_model", "review_model")}
+    if not all(str(v).startswith("gemini") for v in out.values()):
+        die("Antigravity must plan and review with a Gemini model; fix taskplan.json")
+    return out
+
+
+def agy(what, model, prompt, dirs, schema, cwd):
+    """One read-only headless Antigravity call. Returns the structured answer or stops."""
+    cmd = ["agy", "-p", prompt, "--mode", "plan", "--model", model, "--output-format", "json",
+           "--json-schema", json.dumps(schema), "--print-timeout", "20m"]
+    for d in dirs:
+        cmd += ["--add-dir", d]
+    try:
+        r = subprocess.run(cmd, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=1230, cwd=cwd,
+                           env={**os.environ, "AGY_READ_ONLY": "1"})
+        out = json.loads(r.stdout)
+    except FileNotFoundError:
+        die(f"AI {what} NOT DONE: agy is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        die(f"AI {what} NOT DONE: agy timed out")
+    except ValueError:
+        die(f"AI {what} NOT DONE: agy exit {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}")
+    ans = out.get("structured_output")
+    if r.returncode or out.get("status") != "SUCCESS" or not isinstance(ans, dict) or set(schema["required"]) - set(ans):
+        die(f"AI {what} NOT DONE: exit {r.returncode}, {out.get('status')}: "
+            f"{out.get('error') or r.stderr.strip()[-400:] or 'the answer did not match the schema'}")
+    return ans, "denied" in r.stderr.lower()
+
+
+def repo_dirs(h, specs):
+    repos = {}
+    for spec in specs or [os.getcwd()]:
+        d, _, base = spec.partition(":")
+        d = os.path.realpath(os.path.expanduser(d))
+        name = project_of(d) if os.path.isdir(d) else None
+        top = git("rev-parse", "--show-toplevel", cwd=d).stdout.strip() if name else d
+        repos[name or spec] = (top, base or h.get("base_branch") or "main")
+    if set(repos) != set(projects(h)):
+        die("run inside the repo, or give --repo for exactly these: " + ", ".join(projects(h)))
+    return repos
+
+
+def tree_state(repos):
+    return [git("status", "--porcelain", cwd=d).stdout + git("diff", "HEAD", cwd=d, ok=True).stdout for d, _ in repos.values()]
+
+
+def clean(s):
+    return re.sub(r"^#{1,2} ", "### ", SECRETS.sub("[redacted]", str(s)).strip(), flags=re.M).replace("<!--", "")
+
+
+def set_section(text, name, body):
+    pat = rf"(^## {re.escape(name)}\n).*?(?=^## |\Z)"
+    if not re.search(pat, text, re.S | re.M):
+        return text
+    return re.sub(pat, lambda m: m[1] + (body + "\n" if body else "") + "\n", text, count=1, flags=re.S | re.M)
+
+
+def plan(path, specs, feedback):
+    text = read(path)
+    header_untouched(path, text)
+    h = header(text)
+    if h["type"] != "feature" or h["status"] != "DRAFT":
+        die("plan needs a feature in DRAFT; adhoc needs no plan, and incidents are planned by oncall-planner")
+    if feedback:
+        text = set_section(text, "Request or incident",
+                           section(text, "Request or incident") + f"\n\nUser, {stamp()}: {clean(feedback)}")
+    if not section(text, "Request or incident"):
+        die("the task has no request; create it with --request")
+    repos, model = repo_dirs(h, specs), settings()["plan_model"]
+    write(path, text)
+    before = tree_state(repos)
+    dirs = [d for d, _ in repos.values()]
+    ans, _ = agy("plan", model, PLAN_PROMPT.format(
+        plan=path, repos=", ".join(dirs), kind="feature", size=FULL,
+        feedback="The user's latest answers are at the end of the request; revise the current plan." if feedback else ""),
+        [REPO, *dirs], PLAN_SCHEMA, dirs[0])
+    if tree_state(repos) != before:
+        die("AI plan NOT DONE: project files changed during planning; inspect them")
+    for key, name in PLAN_FIELDS.items():
+        text = set_section(text, name, clean(ans[key]))
+    questions = [clean(q).replace("\n", " ") for q in ans["questions"] if str(q).strip()]
+    text = set_section(text, "Open questions", "\n".join("- " + q for q in questions))
+    done = not questions
+    h["ai_plan"] = f"{model} {stamp()}" if done else ""
+    if done and not (section(text, "Proposed solution") and section(text, "Steps")):
+        die("AI plan NOT DONE: Antigravity returned an empty plan")
+    out = log(with_header(text, h), "antigravity", "planned" if done else "plan needs the user's answer")
+    write(path, out)
+    share(path, f"{h['project']}/{h['slug']}: AI plan")
+    print(path)
+    if questions:
+        print("Ask the user, then run plan again with -m:\n" + "\n".join("- " + q for q in questions))
+    else:
+        print("\n\n".join(f"## {n}\n{section(out, n)}" for n in PLAN_FIELDS.values() if section(out, n)))
+
+
+def review(path, specs):
+    """Run Antigravity on the real diffs and record its findings. Only this sets ai_review."""
+    text = read(path)
+    header_untouched(path, text)
+    h = header(text)
+    if h["type"] not in ("feature", "incident") or h["status"] != "IN_REVIEW":
+        die("review needs a feature or incident that is IN_REVIEW")
+    bad = problems(text)
+    if bad:
+        die("; ".join(bad))
+    model, repos = settings()["review_model"], repo_dirs(h, specs)
+    with tempfile.TemporaryDirectory(prefix="taskplan-review-") as tmp:
+        extra = []
+        for name, (d, base) in repos.items():
+            base = next((b for b in (base, "main", "master", "origin/HEAD")
+                         if git("rev-parse", "-q", "--verify", b + "^{commit}", cwd=d, ok=True).returncode == 0), None)
+            if not base:
+                die(f"no base branch found in {name}; use --repo PATH:BASE")
+            fork = git("merge-base", "HEAD", base, cwd=d).stdout.strip()
+            diff = git("diff", fork, cwd=d).stdout
+            new = git("ls-files", "--others", "--exclude-standard", cwd=d).stdout.splitlines()
+            if not diff and not new:
+                die(f"{name} has no changes against {base}")
+            write(os.path.join(tmp, name + ".diff"), diff)
+            extra += [os.path.join(d, n) for n in new]
+        before, dirs = tree_state(repos), [d for d, _ in repos.values()]
+        ans, denied = agy("review", model, REVIEW_PROMPT.format(tmp=tmp, plan=path, extra=", ".join(extra) or "none"),
+                          [REPO, tmp, *dirs], REVIEW_SCHEMA, dirs[0])
+        if tree_state(repos) != before:
+            die("AI review NOT DONE: project files changed during the review; inspect them")
+    n = len(re.findall(r"^### Round \d+", text, re.M)) + 1
+    one = lambda v: " ".join(clean(v).split())
+    lines = [f"- R{n}.{i} {f['severity']} {one(f['location'])}: {one(f['scenario'])} Fix: {one(f['fix'])}\n  - Verdict:"
+             for i, f in enumerate(ans["findings"], 1)] or ["No findings."]
+    lines.append(f"\nNot reviewed: {one(ans['not_reviewed']) or 'nothing reported'}"
+                 + (" Some agy actions were denied." if denied else ""))
+    h["ai_review"] = f"round {n}, {model}, {stamp()}"
+    body = section(text, "Review findings")
+    text = set_section(with_header(text, h), "Review findings",
+                       (body + "\n\n" if body else "") + f"### Round {n} (Antigravity, {model})\n" + "\n".join(lines))
+    write(path, log(text, "antigravity", f"AI review round {n}: {len(ans['findings'])} findings"))
+    share(path, f"{h['project']}/{h['slug']}: AI review round {n}")
+    print(path + "\n" + "\n".join(lines))
+
+
+def doctor():
+    bad = 0
+
+    def show(ok, what, fix=""):
+        nonlocal bad
+        bad += not ok
+        print(("ok    " if ok else "FIX   ") + what + ("" if ok else ": " + fix))
+    show(bool(git("remote").stdout.strip()), "shared repository has a remote", "add a private remote")
+    pull()
+    for f, names in (("~/.claude/settings.json", ("task_gate.py", "user_decision.py")), ("~/.gemini/config/hooks.json", ("task_gate.py",))):
+        p = os.path.expanduser(f)
+        body = read(p) if os.path.exists(p) else ""
+        show(all(n in body for n in names), f"hooks in {f}", "run install-skills.sh")
+    on = [d for d in sorted(os.listdir(PLANS)) if enrolled(d)]
+    show(bool(on), "enrolled projects: " + ", ".join(on), "run taskplan init in a project")
+    model = settings()
+    print("...   asking Antigravity, this can take a minute")
+    for m in sorted(set(model.values())):
+        agy("check", m, "Reply with ok set to true. Do nothing else.", [], {
+            "type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}, REPO)
+        show(True, f"Antigravity answers with {m}")
+    sys.exit(bool(bad))
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("cmd")
+    p.add_argument("args", nargs="*")
+    p.add_argument("--as", dest="who", choices=["claude-code", "antigravity"])
+    for o in ("--project", "--title", "--request", "--projects", "--result", "--verify"):
+        p.add_argument(o)
+    p.add_argument("-m", dest="msg", default="")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--repo", action="append")
+    a = p.parse_args()
+    a.cmd = "reject" if a.cmd == "deny" else a.cmd
+    if not os.path.isdir(PLANS) or git("rev-parse", ok=True).returncode:
+        die("~/shared-repository must be a git repo with a task-plans folder")
+    here = project_of(os.getcwd())
+    in_claude = bool(os.environ.get("CLAUDECODE"))
+    need = lambda n, what: len(a.args) == n or die(f"{a.cmd} needs {what}")
+
+    if a.cmd in WAITING:
+        need(1, "a slug")
+        if in_claude or not sys.stdin.isatty():
+            die("only the user can do this: in the Claude Code chat, or in their own terminal")
+        if a.cmd == "reject" and not a.msg:
+            die("add -m with what to change")
+        pull()
+        path = find(a.args[0], a.project)
+        print(read(path))
+        if input(f"Type the slug to {a.cmd}: ").strip() != a.args[0]:
+            die("cancelled")
+        return apply(a.cmd, path, a.msg)
+    if a.cmd == "doctor":
+        return doctor()
+
+    if a.cmd == "list":
+        pull()
+        for f in tasks():
+            h = header(read(f))
+            if a.all or h["status"] not in CLOSED:
+                print(f"{'+'.join(projects(h)):24} {h['slug']:40} {h['type']:9} {h['status']:27} next: {h['next']}")
+        return
+    if a.cmd == "check":
+        bad = [f"{os.path.relpath(f, PLANS)}: {x}" for f in tasks() for x in problems(read(f))]
+        print("\n".join(bad) or "all tasks valid")
+        sys.exit(bool(bad))
+    if a.cmd == "show":
+        need(1, "a slug")
+        pull()
+        path = find(a.args[0], a.project)
+        print(path + "\n" + read(path))
+        return
+    if a.cmd == "init":
+        proj = a.project or here or die("not inside a git project")
+        pull()
+        os.makedirs(os.path.join(PLANS, proj), exist_ok=True)
+        mark = os.path.join(PLANS, proj, ".enrolled")
+        open(mark, "a").write("" if os.path.exists(mark) and os.path.getsize(mark) else "edit gate on\n")
+        share(mark, f"{proj}: enroll")
+        print(f"{proj}: enrolled")
+        return
+
+    if in_claude and a.who == "antigravity":
+        die("this is Claude Code; do not act as antigravity")
+    who = a.who or ("claude-code" if in_claude else None) or die("add --as antigravity or --as claude-code")
+
+    if a.cmd == "new":
+        need(2, "a type and a slug")
+        kind, slug = a.args
+        if who not in OWNERS[kind]:
+            die(f"{kind} tasks belong to {' or '.join(OWNERS[kind])}, not {who}")
+        if a.projects and kind == "adhoc":
+            die("an adhoc task covers one repo; use a feature for several")
+        proj = CROSS if a.projects else a.project or here or die("not inside a git project; add --project")
+        if kind not in TEMPLATE or not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,60}", slug) or not a.title:
+            die("needs TYPE feature|incident|adhoc|note, a lowercase-hyphen slug, and --title")
+        if not a.projects and (not re.fullmatch(r"[\w.-]+", proj) or proj.startswith((".", "_"))):
+            die("bad project name")
+        if kind == "adhoc":
+            slug = f"{datetime.datetime.now():%Y%m%d}-{slug}"
+        pull()
+        names = parse_projects(a.projects) if a.projects else ""
+        path = os.path.join(PLANS, proj, slug + ".md")
+        if os.path.exists(path):
+            die(f"{path} exists; continue that task")
+        text = read(os.path.join(HERE, TEMPLATE[kind])).replace("<Title>", a.title)
+        h = header(text)
+        h.update(type=kind, project=proj, slug=slug, status=START[kind], next=who)
+        if names:
+            h["projects"] = names
+        text = set_section(text, "Request or incident", clean(a.request)) if a.request else text
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, log(with_header(text, h), who, "created"))
+        if problems(read(path)):
+            os.remove(path)
+            die("the title or request looks like it contains a secret")
+        share(path, f"{proj}/{slug}: new {kind}")
+        print(path)
+        return
+
+    need(2 if a.cmd == "set" else 1, "a slug" + (" and a status" if a.cmd == "set" else ""))
+    if a.cmd in ("set", "save", "promote", "scope") and not a.msg:
+        die("add -m with what changed")
+    path = find(a.args[0], a.project)
+    if a.cmd in ("plan", "review"):
+        if who != "claude-code":
+            die("Claude Code starts this; Antigravity performs it")
+        pull()
+        return plan(path, a.repo, a.msg) if a.cmd == "plan" else review(path, a.repo)
+    if a.cmd == "set":
+        pull()
+        return move(path, a.args[1], who, a.msg)
+    text = read(path)
+    header_untouched(path, text)
+    h = header(text)
+    if h["next"] not in (who, "human") or h["status"] in CLOSED:
+        die(f"this task is {h['status']} and belongs to {h['next']}")
+    if a.cmd == "save":
+        out = log(text, who, a.msg)
+    elif a.cmd == "done":
+        if h["type"] not in ("adhoc", "note"):
+            die("only adhoc tasks and notes close this way")
+        if not a.result or not a.verify:
+            die("needs --result and --verify (say 'not verified: <reason>' if nothing was run)")
+        h.update(status="DONE", next="none")
+        out = log(with_header(text, h), who, f"DONE. Result: {a.result} Verification: {a.verify}")
+    elif a.cmd == "promote":
+        if h["type"] != "adhoc":
+            die("only adhoc tasks can be promoted")
+        t2 = read(os.path.join(HERE, TEMPLATE["feature"])).replace("<Title>", re.search(r"^# (.*)", text, re.M)[1])
+        h2 = header(t2)
+        h2.update(type="feature", project=h["project"], slug=h["slug"], status="DRAFT", next=who)
+        t2 = set_section(t2, "Request or incident", section(text, "Request or incident"))
+        old = section(text, "Log") + "\n"
+        out = log(with_header(t2, h2).rstrip() + "\n" + old, who, "promoted from adhoc. " + a.msg)
+    elif a.cmd == "scope":
+        if h["type"] == "adhoc" or h["status"] != "DRAFT" or not a.projects:
+            die("needs --projects and a feature, incident, or note in DRAFT; for a later status set DRAFT first")
+        pull()
+        h.update(projects=parse_projects(a.projects), project=CROSS)
+        dest = os.path.join(PLANS, CROSS, h["slug"] + ".md")
+        if dest != path and os.path.exists(dest):
+            die(f"{dest} exists")
+        out = log(with_header(text, h), who, f"repos: {h['projects']}. {a.msg}")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        write(dest, out)
+        if dest != path:
+            os.remove(path)
+        share(dest, f"{h['slug']}: covers {h['projects']}", *([path] if dest != path else []))
+        print(dest)
+        return
+    else:
+        die(f"unknown command {a.cmd}")
+    bad = problems(out)
+    if bad:
+        die("not saved: " + "; ".join(bad))
+    pull()
+    write(path, out)
+    share(path, f"{h['project']}/{h['slug']}: {a.cmd}")
+    print(f"{h['slug']}: {header(out)['status']}, next: {header(out)['next']}")
+
+
+if __name__ == "__main__":
+    main()
