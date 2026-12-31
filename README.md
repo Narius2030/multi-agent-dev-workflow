@@ -1,6 +1,8 @@
-#  multi-agent-dev-workflow
+# multi-agent-dev-workflow
 
-A collection of reusable **agent skills** for Google Antigravity / Gemini-based coding agents, plus an optional **two-agent workflow** in which you talk only to Claude Code: it runs the work and writes the code, calls Antigravity to plan and review, and you approve. Each skill is a self-contained Markdown workflow (`SKILL.md`) that tells the agent how to handle a specific kind of engineering request — from quick one-off tasks to gated feature development, debugging, code review, and research.
+A development workflow in which AI agents have separate roles and you make the decisions. You talk only to **Claude Code**: it runs the work and writes the code. It calls **Google Antigravity** (Gemini) to plan features and review changes. For a feature, nothing is coded before you approve the plan, and nothing is finished before you accept the result.
+
+It is built from reusable **agent skills**, plus the hooks and the `taskplan` command that enforce the roles. Each skill is a self-contained Markdown file (`SKILL.md`) for one kind of engineering request, from quick one-off tasks to gated feature development, debugging, code review, and research. You can also use the skills on their own.
 
 The skills focus on correctness, data integrity, and safety for software and data-platform work. They share a few rules: understand the system before changing it, work from evidence, make focused changes, and never claim a check passed unless it actually ran.
 
